@@ -88,9 +88,9 @@ p wt sw ^                     # default branch; `-` = previous worktree
 p wt merge                    # squash, rebase, fast-forward into main, remove worktree
 p wt rm                       # remove the current worktree (and its branch, if merged)
 
-# Move a linked worktree branch back onto the primary checkout
-p worktree checkout <branch-name>
-p worktree co <branch-name>
+# Check out a branch in the primary checkout, clearing worktrees out of the way
+p checkout                    # fuzzy-find a local or origin branch (short: `p co`)
+p co <branch-name>            # no exact match opens the picker prefilled
 
 # Manage org visibility
 p org list
@@ -163,13 +163,15 @@ Worktree commands act on the project containing the current directory. From anyw
 - `merge [target]` requires a clean worktree, rebases onto the target, squashes multiple commits (`--no-squash` to keep them, `-m` for the message), fast-forwards the target, then removes the worktree and branch (`--no-remove` to keep them).
 - `remove` (`rm`) removes the current (or named) worktree and deletes its branch when it is already merged into the default branch. `-f` removes dirty worktrees; `-D` deletes unmerged branches.
 
+`p checkout` (`p co`, `p wt co`) is for getting back to one checkout. If a linked worktree holds the branch, its uncommitted changes move to the primary checkout and the worktree is removed, along with git-ignored files in it such as `node_modules` or `.env`. Uncommitted changes already in the primary checkout are stashed. Locked worktrees and unfinished merges or rebases are refused.
+
 **worktrunk compatibility.** `p` reads worktrunk's own config, so repos already set up for `wt` work unchanged:
 
 - `worktree-path` in `~/.config/worktrunk/config.toml` (default `{{ repo_path }}/../{{ repo }}.{{ branch | sanitize }}`, giving `~/code/repo.feature-x`).
 - Hooks from `.config/wt.toml` (project) and the user config, in any of worktrunk's string / table / `[[pipeline]]` forms: `pre-start` (also `post-create`), `post-start`, `post-switch`, `pre-merge`, `post-merge`, `pre-remove`, `post-remove`. `pre-*` hooks block and abort on failure; `post-*` hooks run in the background and log to `.git/pm-logs/`. Project hooks need approval the first time (`--yes` to approve without prompting); approvals are saved in the repo's local git config.
 - Templates support worktrunk's common variables (`branch`, `worktree_path`, `worktree_name`, `repo`, `repo_path`, `default_branch`, `base`, `target`, `commit`, ...) and the filters `sanitize`, `basename`, `dirname`, `hash_port`, `lower` and `upper`. `{% ... %}` blocks are not supported. `hash_port` yields a stable port in 10000–19999, but not the same number worktrunk would pick.
 
-To change the shell's directory, `switch`, `merge` and `remove` rely on the shell integration installed by `p hook-install`. Without it, `switch` opens a subshell in the worktree, the same way `p <project>` does.
+To change the shell's directory, `switch`, `merge`, `remove` and `checkout` rely on the shell integration installed by `p hook-install`. Without it, `switch` opens a subshell in the worktree, the same way `p <project>` does.
 
 ### Shell hook
 

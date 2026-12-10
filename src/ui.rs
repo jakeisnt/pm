@@ -27,13 +27,33 @@ pub fn fuzzy_select(
     input: &str,
     initial_query: Option<&str>,
 ) -> Result<Option<String>> {
+    select(prompt, input, initial_query, &["1", "2"])
+}
+
+/// Like `fuzzy_select`, but only the first column is searched.
+pub fn fuzzy_select_by_name(
+    prompt: &str,
+    input: &str,
+    initial_query: Option<&str>,
+) -> Result<Option<String>> {
+    select(prompt, input, initial_query, &["1"])
+}
+
+fn select(
+    prompt: &str,
+    input: &str,
+    initial_query: Option<&str>,
+    search: &[&str],
+) -> Result<Option<String>> {
     let mut options_builder = SkimOptionsBuilder::default();
     options_builder
         .prompt(format!("{} ", prompt.bright_cyan().bold()))
         .height("80%")
         .reverse(true)
         .border(BorderType::Rounded)
+        .ansi(true)
         .with_nth(vec!["1".to_string(), "2".to_string()])
+        .nth(search.iter().map(ToString::to_string).collect::<Vec<_>>())
         .delimiter(Regex::new("\t").context("failed to configure selector delimiter")?);
     if let Some(query) = initial_query {
         options_builder.query(query.to_string());
@@ -41,7 +61,7 @@ pub fn fuzzy_select(
     let options = options_builder
         .build()
         .context("failed to configure selector")?;
-    let item_reader = SkimItemReader::new(SkimItemReaderOption::default().ansi(true));
+    let item_reader = SkimItemReader::new(SkimItemReaderOption::from_options(&options));
     let items = item_reader.of_bufread(Cursor::new(input.to_string()));
     let output = Skim::run_with(options, Some(items))
         .map_err(|err| anyhow::anyhow!("failed to run selector: {err}"))?;

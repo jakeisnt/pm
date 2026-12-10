@@ -64,6 +64,13 @@ pub enum Commands {
         /// Desired new project name.
         new_name: String,
     },
+    /// Fuzzy-find a branch and check it out in the primary checkout.
+    ///
+    /// If a linked worktree has the branch, its uncommitted changes move over
+    /// and the worktree is removed, including its git-ignored files.
+    /// Uncommitted changes in the primary checkout are stashed.
+    #[command(visible_alias = "co")]
+    Checkout(CheckoutArgs),
     Dev,
     Config {
         #[command(subcommand)]
@@ -174,9 +181,9 @@ pub enum WorktreeCmd {
     /// Squash, rebase and fast-forward the current branch into the target
     /// (default: the default branch), then remove the worktree.
     Merge(MergeArgs),
-    /// Move a linked worktree's branch (and its changes) onto the primary checkout.
-    #[command(alias = "co")]
-    Checkout { branch_name: String },
+    /// Same as `p checkout`.
+    #[command(visible_alias = "co")]
+    Checkout(CheckoutArgs),
 }
 
 /// Hook options shared by every worktree command that runs hooks.
@@ -188,6 +195,15 @@ pub struct HookArgs {
     /// Skip hooks.
     #[arg(long)]
     pub no_hooks: bool,
+}
+
+#[derive(Args)]
+pub struct CheckoutArgs {
+    /// Branch name, `^` (default), `@` (current) or `-` (previous); anything
+    /// else prefills the picker.
+    pub branch: Option<String>,
+    #[command(flatten)]
+    pub hooks: HookArgs,
 }
 
 #[derive(Args)]

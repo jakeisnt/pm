@@ -45,6 +45,9 @@ async fn run() -> Result<()> {
         Some(Commands::Worktree { project, command }) => {
             return worktree_cmd(project, command).await;
         }
+        Some(Commands::Checkout(args)) => {
+            return worktree_cmd(None, Some(cli::WorktreeCmd::Checkout(args))).await;
+        }
         _ => {}
     }
 
@@ -78,7 +81,12 @@ async fn run() -> Result<()> {
         Some(Commands::Org { command }) => org_cmd(&pool, command)?,
         Some(Commands::Github { command }) => github_cmd(command).await?,
         Some(cmd @ Commands::Index { .. }) => index_cmd(&pool, cmd).await?,
-        Some(Commands::Hook { .. } | Commands::HookInstall { .. } | Commands::Worktree { .. }) => {
+        Some(
+            Commands::Hook { .. }
+            | Commands::HookInstall { .. }
+            | Commands::Worktree { .. }
+            | Commands::Checkout(_),
+        ) => {
             unreachable!("handled before connecting to the database")
         }
         None => select_cmd(&pool, cli).await?,

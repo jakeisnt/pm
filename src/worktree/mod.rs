@@ -1,6 +1,7 @@
 //! Worktree management modelled on worktrunk (https://worktrunk.dev): worktrees
 //! are addressed by branch name and their paths come from a template.
 
+mod checkout;
 mod hooks;
 mod template;
 
@@ -28,7 +29,7 @@ pub fn run(cmd: Option<WorktreeCmd>) -> Result<()> {
         WorktreeCmd::List(args) => list(args),
         WorktreeCmd::Remove(args) => remove(args),
         WorktreeCmd::Merge(args) => merge(args),
-        WorktreeCmd::Checkout { branch_name } => checkout(&branch_name),
+        WorktreeCmd::Checkout(args) => checkout::checkout(args),
     }
 }
 
@@ -1014,67 +1015,6 @@ fn squash_message(dir: &Path, target: &str, branch: &str) -> Result<String> {
         message.push_str(&format!("- {subject}\n"));
     }
     Ok(message)
-}
-
-fn checkout(branch: &str) -> Result<()> {
-    let repo = Repo::discover()?;
-    let primary = &repo.primary;
-    if !git::branch_exists(&primary.path, branch) {
-        bail!("branch not found: {branch}");
-    }
-    git::ensure_clean(&primary.path, "primary worktree")?;
-    let source = repo.for_branch(branch);
-
-    let mut stash_ref = None;
-    if let Some(source) = source.filter(|w| w.path != primary.path) {
-        stash_ref = stash_worktree_changes(&source.path, branch)?;
-        git::run(&source.path, &["switch", "--detach"])?;
-    }
-
-    git::run(&primary.path, &["switch", branch])?;
-
-    if let Some(stash_ref) = stash_ref {
-        git::run(&primary.path, &["stash", "apply", "--index", &stash_ref])?;
-        drop_stash_if_still_top(&primary.path, &stash_ref)?;
-    }
-
-    success(&format!(
-        "Checked out {} in {}",
-        branch.bold(),
-        tildify(&primary.path)
-    ));
-    Ok(())
-}
-
-fn stash_worktree_changes(path: &Path, branch: &str) -> Result<Option<String>> {
-    let status = git::output(path, &["status", "--porcelain"])?;
-    if status.trim().is_empty() {
-        return Ok(None);
-    }
-    let before = git::output(path, &["rev-parse", "--verify", "-q", "refs/stash"]).ok();
-    git::run(
-        path,
-        &[
-            "stash",
-            "push",
-            "-u",
-            "-m",
-            &format!("pm worktree checkout {branch}"),
-        ],
-    )?;
-    let after = git::output(path, &["rev-parse", "--verify", "-q", "stash@{0}"]).ok();
-    if before == after {
-        bail!("git stash did not create a stash for {}", path.display());
-    }
-    Ok(after)
-}
-
-fn drop_stash_if_still_top(path: &Path, stash_hash: &str) -> Result<()> {
-    let top = git::output(path, &["rev-parse", "--verify", "-q", "stash@{0}"])?;
-    if top.trim() != stash_hash.trim() {
-        bail!("applied stash {stash_hash}, but it is no longer stash@{{0}}; leaving it in place");
-    }
-    git::run(path, &["stash", "drop", "stash@{0}"])
 }
 
 /// Ask the wrapping shell function to `cd` into `path`. Returns false when the
