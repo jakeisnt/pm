@@ -222,7 +222,9 @@ pub fn scan(db: &Connection) -> Result<usize> {
                 .max_depth(config.depth() + 1)
                 .into_iter()
                 .filter_map(Result::ok)
-                .filter(|e| e.file_type().is_dir() && e.path().join(".git").exists())
+                // A `.git` directory marks a primary checkout; linked
+                // worktrees (a `.git` file) belong to their workspace.
+                .filter(|e| e.file_type().is_dir() && e.path().join(".git").is_dir())
                 .map(|e| e.into_path())
         })
         .collect();
@@ -297,21 +299,6 @@ pub fn touch(db: &Connection, project: &Project) -> Result<()> {
     db.execute(
         "INSERT INTO project_history(id,project_id,opened_at,created_at,updated_at) VALUES(?1,?2,?3,?3,?3)",
         params![Uuid::new_v4().to_string(), project.id, now()],
-    )?;
-    Ok(())
-}
-
-pub fn orgs(db: &Connection) -> Result<Vec<(String, bool)>> {
-    let mut stmt =
-        db.prepare("SELECT name,hidden FROM orgs WHERE deleted_at IS NULL ORDER BY name")?;
-    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
-pub fn set_org_hidden(db: &Connection, name: &str, hidden: bool) -> Result<()> {
-    db.execute(
-        "INSERT INTO orgs(name,hidden,created_at,updated_at) VALUES(?1,?2,?3,?3) ON CONFLICT(name) DO UPDATE SET hidden=excluded.hidden,updated_at=excluded.updated_at,deleted_at=NULL",
-        params![name, hidden, now()],
     )?;
     Ok(())
 }
@@ -393,10 +380,10 @@ mod tests {
     fn transaction_rolls_back_on_error() {
         let db = test_db();
         let result: Result<()> = transaction(&db, || {
-            set_org_hidden(&db, "acme", true)?;
+            set_meta(&db, "k", "v")?;
             bail!("boom")
         });
         assert!(result.is_err());
-        assert!(orgs(&db).unwrap().iter().all(|(name, _)| name != "acme"));
+        assert_eq!(get_meta(&db, "k").unwrap(), None);
     }
 }

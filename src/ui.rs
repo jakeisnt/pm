@@ -16,10 +16,6 @@ use std::{
     process::Command,
 };
 
-pub fn style_scope(scope: &str) -> colored::ColoredString {
-    scope.bold().color(Color::BrightCyan)
-}
-
 /// Fuzzy-pick one tab-separated line. The first two columns are shown and
 /// searched; the rest (e.g. an id) only come back in the returned line.
 pub fn fuzzy_select(
@@ -82,15 +78,27 @@ pub fn style_path(path: &str) -> colored::ColoredString {
     path.dimmed()
 }
 
-pub fn spawn_agent_in(path: &str) -> Result<()> {
-    Command::new("pi")
+/// Run the configured agent in `path` (through the shell, so it may carry flags).
+pub fn spawn_agent_in(path: &Path) -> Result<()> {
+    let agent = crate::config::load().agent().to_string();
+    Command::new("sh")
+        .args(["-c", &agent])
         .current_dir(path)
         .status()
-        .context("failed to launch pi")?;
+        .with_context(|| format!("failed to launch {agent}"))?;
     Ok(())
 }
 
-pub fn spawn_shell_in(path: &str) -> Result<()> {
+/// Move the user into `path`: `cd` through the shell hook when installed,
+/// otherwise a subshell there.
+pub fn enter(path: &Path) -> Result<()> {
+    if !crate::shell::cd(path)? {
+        spawn_shell_in(path)?;
+    }
+    Ok(())
+}
+
+fn spawn_shell_in(path: &Path) -> Result<()> {
     let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
     let shell_path = PathBuf::from(&shell);
     let shell_name = shell_path
@@ -161,17 +169,6 @@ pub fn can_prompt_interactively() -> bool {
     }
 
     io::stdin().is_terminal() && io::stdout().is_terminal()
-}
-
-pub fn terminal_interface() -> String {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return "a non-interactive terminal".to_string();
-    }
-
-    env::var("TERM_PROGRAM")
-        .map(|program| format!("{program} terminal"))
-        .or_else(|_| env::var("TERM").map(|term| format!("{term} terminal")))
-        .unwrap_or_else(|_| "this terminal".to_string())
 }
 
 // Status lines (worktrunk-style symbols), all on stderr so stdout stays scriptable.

@@ -3,7 +3,6 @@ mod config;
 mod db;
 mod git;
 mod github;
-mod github_auth;
 mod project;
 mod shell;
 mod sync;
@@ -12,209 +11,104 @@ mod worktree;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use cli::{Cli, Commands, ConfigCmd, GithubCmd, OrgCmd};
+use cli::{Cli, Commands};
 use colored::Colorize;
-use github::GitHub;
 use project::Project;
 use rusqlite::Connection;
 use std::{
-    collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
 };
 
-#[tokio::main]
-async fn main() {
-    if let Err(e) = run().await {
+fn main() {
+    if let Err(e) = run() {
         eprintln!("{} {e:#}", "error:".red().bold());
         std::process::exit(1);
     }
 }
 
-async fn run() -> Result<()> {
+fn run() -> Result<()> {
     let cli = Cli::parse();
-    // Commands that don't touch the project index.
     match cli.command {
-        Some(Commands::Hook { shell }) => {
-            shell::print_hook(shell);
-            return Ok(());
-        }
-        Some(Commands::HookInstall { shell }) => return shell::install_hook(shell),
-        Some(Commands::Worktree { project, command }) => {
-            return worktree_cmd(project, command).await;
-        }
-        Some(Commands::Checkout(args)) => {
-            return worktree_cmd(None, Some(cli::WorktreeCmd::Checkout(args))).await;
-        }
+        Some(Commands::Hook { shell, install }) => return shell::hook(shell, install),
+        Some(Commands::Checkout { branch }) => return worktree::checkout(branch),
         _ => {}
     }
 
-    let pool = db::open()?;
+    let db = db::open()?;
     if !matches!(cli.command, Some(Commands::Index { .. })) {
-        refresh_index(&pool);
+        // Never fails a command: a stale index is still useful.
+        if let Err(e) = sync::refresh_in_background(&db) {
+            ui::warn(&format!("background sync not started: {e:#}"));
+        }
     }
 
     match cli.command {
-        Some(Commands::Resolve { name }) => match project::resolve(&pool, &name).await? {
-            Some(p) => print!("{}", p.path),
-            None => std::process::exit(1),
-        },
-        Some(Commands::Create {
-            name,
-            public,
-            private: _,
-            description,
-        }) => create_cmd(&pool, &name, public, description).await?,
-        Some(Commands::List {
-            source,
-            scope,
-            json,
-        }) => list(&pool, source, scope, json)?,
-        Some(Commands::Remove { path, force }) => remove_cmd(&pool, path, force)?,
-        Some(Commands::Rename { old_name, new_name }) => {
-            rename_cmd(&pool, &old_name, &new_name).await?
+        None => jump(&db, cli),
+        Some(Commands::List { json }) => list(&db, json),
+        Some(Commands::Create { name, description }) => create(&db, &name, description),
+        Some(Commands::Rename { old_name, new_name }) => rename_cmd(&db, &old_name, &new_name),
+        Some(Commands::Remove { path, force }) => remove_cmd(&db, path, force),
+        Some(Commands::Worktree { open, command }) => worktree::run(&db, open, command),
+        Some(Commands::Index { background }) => {
+            match sync::run(&db, !background)? {
+                Some(synced) if !background => sync::report(&synced),
+                None if !background => ui::info("a sync is already running"),
+                _ => {}
+            }
+            Ok(())
         }
-        Some(Commands::Dev) => dev_cmd()?,
-        Some(Commands::Config { command }) => config_cmd(command)?,
-        Some(Commands::Org { command }) => org_cmd(&pool, command)?,
-        Some(Commands::Github { command }) => github_cmd(command).await?,
-        Some(cmd @ Commands::Index { .. }) => index_cmd(&pool, cmd).await?,
-        Some(
-            Commands::Hook { .. }
-            | Commands::HookInstall { .. }
-            | Commands::Worktree { .. }
-            | Commands::Checkout(_),
-        ) => {
-            unreachable!("handled before connecting to the database")
-        }
-        None => select_cmd(&pool, cli).await?,
-    }
-    Ok(())
-}
-
-/// Kick off a background sync if the index is stale; never fails a command.
-fn refresh_index(db: &Connection) {
-    if let Err(e) = sync::refresh_in_background(db) {
-        ui::warn(&format!("background sync not started: {e:#}"));
+        Some(Commands::Hook { .. } | Commands::Checkout { .. }) => unreachable!(),
     }
 }
 
-async fn select_cmd(db: &Connection, cli: Cli) -> Result<()> {
-    if cli.json {
-        println!("{}", serde_json::to_string(&db::projects(db)?)?);
-        return Ok(());
-    }
-    let Some(p) = project::resolve_or_pick(db, cli.name.as_deref()).await? else {
+fn jump(db: &Connection, cli: Cli) -> Result<()> {
+    let Some(p) = project::resolve_or_pick(db, cli.name.as_deref())? else {
         return Ok(());
     };
     db::touch(db, &p)?;
-
-    if cli.path || cli.silent {
-        if cli.path {
-            print!("{}", p.path);
-        }
+    let path = Path::new(&p.path);
+    if cli.path {
+        print!("{}", p.path);
     } else if cli.agent {
-        ui::spawn_agent_in(&p.path)?;
+        ui::spawn_agent_in(path)?;
     } else if let Some(cmd) = cli.open {
-        Command::new(cmd).arg(&p.path).status()?;
-    } else if let Some(app) = cli.app {
-        Command::new("open").args(["-a", &app, &p.path]).status()?;
+        Command::new(cmd).arg(path).status()?;
     } else {
-        ui::spawn_shell_in(&p.path)?;
+        ui::enter(path)?;
     }
     Ok(())
 }
 
-/// Run a worktree command in the named project, or in the project that
-/// contains the current directory.
-async fn worktree_cmd(project: Option<String>, command: Option<cli::WorktreeCmd>) -> Result<()> {
-    if let Some(name) = project {
-        let db = db::open()?;
-        refresh_index(&db);
-        let Some(project) = project::resolve_or_pick(&db, Some(&name)).await? else {
-            return Ok(());
-        };
-        env::set_current_dir(&project.path)
-            .with_context(|| format!("cannot enter {}", project.path))?;
-    } else if git::repo_root(&env::current_dir()?).is_none() {
-        bail!(
-            "not inside a project; pass {} or cd into one",
-            "--project <name>".bold()
-        );
+fn list(db: &Connection, json: bool) -> Result<()> {
+    let projects = db::projects(db)?;
+    if json {
+        println!("{}", serde_json::to_string(&projects)?);
+    } else {
+        for p in projects {
+            println!("{}  {}", ui::style_name(&p.name), ui::style_path(&p.path));
+        }
     }
-    worktree::run(command)
+    Ok(())
 }
 
-async fn create_cmd(
-    db: &Connection,
-    name: &str,
-    public: bool,
-    description: Option<String>,
-) -> Result<()> {
-    if public {
-        bail!(
-            "creating public repositories with p is disabled; create public repositories manually"
-        );
-    }
-
-    let github = GitHub::new(Some(github_auth::require_token()?));
-    let login = github
-        .current_user()
-        .await?
-        .context("GitHub authentication is invalid; run `p github login` or `gh auth login`")?;
-
-    let (owner, repo) = name.split_once('/').unwrap_or((&login, name));
-    validate_github_repo_parts(owner, repo)?;
-
+fn create(db: &Connection, name: &str, description: Option<String>) -> Result<()> {
+    let full_name = match name.split_once('/') {
+        Some(_) => name.to_string(),
+        None => format!("{}/{name}", github::login()?),
+    };
+    let (owner, repo) = full_name.split_once('/').unwrap_or_default();
+    validate_project_name(owner)?;
+    validate_project_name(repo)?;
     let target = project::github_checkout_path(owner, repo)?;
     if target.exists() {
-        bail!("local target already exists: {}", target.display());
+        bail!("{} already exists", target.display());
     }
-
-    let org = (!owner.eq_ignore_ascii_case(&login)).then_some(owner);
-    let created = github
-        .create_repo(org, repo, description.as_deref())
-        .await?;
-    git::clone(&created.clone_url, &target, github.token())?;
+    github::create_private(&full_name, description.as_deref())?;
+    github::clone(&full_name, &target)?;
     db::upsert_project(db, &target)?;
     println!("{}", target.display());
-    Ok(())
-}
-
-fn validate_github_repo_parts(owner: &str, repo: &str) -> Result<()> {
-    if owner.is_empty() || repo.is_empty() || repo.contains('/') {
-        bail!("invalid GitHub repository name: {owner}/{repo}");
-    }
-    Ok(())
-}
-
-fn list(db: &Connection, source: Option<String>, scope: Option<String>, json: bool) -> Result<()> {
-    let mut ps = db::projects(db)?;
-    if let Some(s) = source {
-        ps.retain(|p| p.source == s);
-    }
-    if let Some(s) = scope {
-        ps.retain(|p| p.scope.as_deref() == Some(&s));
-    }
-    if json {
-        println!("{}", serde_json::to_string(&ps)?);
-    } else {
-        let mut groups: BTreeMap<String, Vec<Project>> = BTreeMap::new();
-        for p in ps {
-            groups
-                .entry(p.scope.clone().unwrap_or("unscoped".into()))
-                .or_default()
-                .push(p);
-        }
-        for (g, items) in groups {
-            println!("{}", ui::style_scope(&g));
-            for p in items {
-                println!("  {}  {}", ui::style_name(&p.name), ui::style_path(&p.path));
-            }
-        }
-    }
     Ok(())
 }
 
@@ -232,13 +126,7 @@ fn remove_cmd(db: &Connection, path: Option<String>, force: bool) -> Result<()> 
                 return Ok(());
             }
         } else {
-            ui::warn(&format!(
-                "refusing to delete without {} in {}; re-run with {} to permanently delete the directory above",
-                "--force".bold(),
-                ui::terminal_interface().dimmed(),
-                "--force".bold(),
-            ));
-            return Ok(());
+            bail!("refusing to delete without --force when not interactive");
         }
     }
 
@@ -263,7 +151,7 @@ fn remove_cmd(db: &Connection, path: Option<String>, force: bool) -> Result<()> 
     Ok(())
 }
 
-async fn rename_cmd(db: &Connection, project_name: &str, new_name: &str) -> Result<()> {
+fn rename_cmd(db: &Connection, project_name: &str, new_name: &str) -> Result<()> {
     validate_project_name(new_name)?;
     let project = db::find_project(db, project_name)?
         .with_context(|| format!("no project found for {project_name}"))?;
@@ -289,14 +177,8 @@ async fn rename_cmd(db: &Connection, project_name: &str, new_name: &str) -> Resu
         let (owner, _) = old_full_name
             .split_once('/')
             .with_context(|| format!("invalid indexed GitHub repository name: {old_full_name}"))?;
-        let full_name = GitHub::new(Some(github_auth::require_token()?))
-            .rename_repo(old_full_name, new_name)
-            .await?
-            .full_name;
-        if full_name != format!("{owner}/{new_name}") {
-            bail!("GitHub returned an unexpected repository name after rename: {full_name}");
-        }
-        Some(full_name)
+        github::rename(old_full_name, new_name)?;
+        Some(format!("{owner}/{new_name}"))
     } else {
         None
     };
@@ -369,7 +251,7 @@ fn update_github_remote(path: &Path, old_full_name: &str, new_full_name: &str) -
     if new_url == old_url {
         bail!("renamed project, but could not recognize the GitHub origin URL: {old_url}");
     }
-    git::run(path, &["remote", "set-url", "origin", &new_url])
+    git::output(path, &["remote", "set-url", "origin", &new_url]).map(drop)
 }
 
 enum RemoveTarget {
@@ -445,114 +327,4 @@ fn print_remove_target(target: &RemoveTarget, force: bool) {
             );
         }
     }
-}
-
-fn dev_cmd() -> Result<()> {
-    let cwd = env::current_dir()?;
-    for (file, cmd, args) in [
-        ("bun.lock", "bun", vec!["run", "dev"]),
-        ("package.json", "npm", vec!["run", "dev"]),
-        ("Cargo.toml", "cargo", vec!["run"]),
-    ] {
-        if cwd.join(file).exists() {
-            Command::new(cmd).args(args).current_dir(cwd).status()?;
-            return Ok(());
-        }
-    }
-    bail!("could not detect dev command")
-}
-
-fn config_cmd(cmd: ConfigCmd) -> Result<()> {
-    let path = config::active_path()?;
-    let mut v: serde_json::Value = match fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text)
-            .with_context(|| format!("{} is not valid JSON", path.display()))?,
-        Err(_) => serde_json::json!({}),
-    };
-    match cmd {
-        ConfigCmd::List => {
-            ui::info(&format!("config @ {}", ui::tildify(&path)));
-            println!("{}", serde_json::to_string_pretty(&v)?);
-            return Ok(());
-        }
-        // `3` and `["~/code"]` are stored as JSON; anything else as a string.
-        ConfigCmd::Set { key, value } => {
-            v[&key] = serde_json::from_str(&value).unwrap_or(serde_json::Value::String(value))
-        }
-        ConfigCmd::Delete { key } => {
-            if let Some(o) = v.as_object_mut() {
-                o.remove(&key);
-            }
-        }
-    }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&path, serde_json::to_string_pretty(&v)? + "\n")?;
-    Ok(())
-}
-
-fn org_cmd(db: &Connection, cmd: OrgCmd) -> Result<()> {
-    match cmd {
-        OrgCmd::List => {
-            for (n, hidden) in db::orgs(db)? {
-                if hidden {
-                    println!("{} {}", ui::style_name(&n), "(hidden)".yellow());
-                } else {
-                    println!("{}", ui::style_name(&n));
-                }
-            }
-        }
-        OrgCmd::Hide { name } => db::set_org_hidden(db, &name, true)?,
-        OrgCmd::Show { name } => db::set_org_hidden(db, &name, false)?,
-    }
-    Ok(())
-}
-
-async fn github_cmd(cmd: GithubCmd) -> Result<()> {
-    match cmd {
-        GithubCmd::Login { client_id } => github_auth::login(client_id).await?,
-        GithubCmd::Status => github_auth::status().await?,
-        GithubCmd::Logout => github_auth::logout()?,
-    }
-    Ok(())
-}
-
-async fn index_cmd(db: &Connection, cmd: Commands) -> Result<()> {
-    let Commands::Index {
-        path,
-        quiet,
-        watch,
-        interval,
-        background,
-    } = cmd
-    else {
-        unreachable!("index_cmd only handles Commands::Index")
-    };
-    if let Some(path) = path {
-        let Some(root) = git::repo_root(Path::new(&path)) else {
-            if !quiet {
-                ui::warn("not inside a git repository");
-            }
-            return Ok(());
-        };
-        db::upsert_project(db, &root)?;
-        if !quiet {
-            ui::success(&format!("indexed {}", root.display()));
-        }
-        return Ok(());
-    }
-    if watch {
-        let interval = interval
-            .map(Duration::from_secs)
-            .unwrap_or_else(|| config::load().sync_interval());
-        return sync::watch(db, interval).await;
-    }
-    match sync::run(db, !background).await? {
-        Some(synced) if !quiet => sync::report(&synced),
-        Some(_) => {}
-        None if !quiet => ui::info("a sync is already running in the background"),
-        None => {}
-    }
-    Ok(())
 }

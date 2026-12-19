@@ -1,15 +1,15 @@
 //! Keeping the project index in sync with disk and GitHub, off the hot path.
 //!
 //! Foreground commands only read the SQLite index. When it is older than the
-//! configured `syncInterval`, they spawn a detached `p index --quiet` worker
-//! and carry on with what's already indexed. A lock file keeps it to one
-//! worker at a time. `p index --watch` runs the worker continuously instead.
+//! configured `syncInterval`, they spawn a detached `p index --background`
+//! worker and carry on with what's already indexed. A lock file keeps it to
+//! one worker at a time.
 //!
 //! GitHub is expected to fail often. A failed GitHub pass never undoes the
 //! local pass or drops repos indexed earlier, and repeated failures back off
 //! (5 min doubling to an hour) instead of hammering it.
 
-use crate::{config, db, github::GitHub, github_auth, ui};
+use crate::{config, db, github, ui};
 use anyhow::{Context, Result};
 use colored::Colorize;
 use rusqlite::Connection;
@@ -46,9 +46,8 @@ pub enum Remote {
 
 /// Sync local roots and (when authenticated) GitHub into the index.
 /// Returns `None` when another sync already holds the lock. `force` is an
-/// explicit `p index`: it ignores the GitHub backoff and retries briefly,
-/// since someone is waiting; background syncs are patient instead.
-pub async fn run(db: &Connection, force: bool) -> Result<Option<Synced>> {
+/// explicit `p index`: it ignores the GitHub backoff.
+pub fn run(db: &Connection, force: bool) -> Result<Option<Synced>> {
     let lock = File::create(db::data_dir()?.join("sync.lock"))?;
     match lock.try_lock() {
         Ok(()) => {}
@@ -60,14 +59,14 @@ pub async fn run(db: &Connection, force: bool) -> Result<Option<Synced>> {
     // Record the local pass before touching the network, so a GitHub outage
     // doesn't leave the index looking unsynced (and foreground rescanning).
     db::set_meta(db, LAST_SYNC, &db::now().to_string())?;
-    let remote = sync_remote(db, force).await?;
+    let remote = sync_remote(db, force)?;
     Ok(Some(Synced { local, remote }))
 }
 
-async fn sync_remote(db: &Connection, force: bool) -> Result<Remote> {
-    let Some(token) = github_auth::load_token()? else {
+fn sync_remote(db: &Connection, force: bool) -> Result<Remote> {
+    if !github::logged_in() {
         return Ok(Remote::NotLoggedIn);
-    };
+    }
     let failures = meta_time(db, REMOTE_FAILURES);
     let retry_at = meta_time(db, REMOTE_ATTEMPT) + remote_backoff(failures).as_millis() as i64;
     if !force && failures > 0 && db::now() < retry_at {
@@ -76,14 +75,11 @@ async fn sync_remote(db: &Connection, force: bool) -> Result<Remote> {
         });
     }
     db::set_meta(db, REMOTE_ATTEMPT, &db::now().to_string())?;
-    // Someone is waiting on an explicit `p index`; the detached worker can be patient.
-    let github = GitHub::new(Some(token));
-    let github = if force { github } else { github.patient() };
-    match github.user_repos().await {
+    match github::user_repos() {
         Ok(repos) => {
             db::transaction(db, || {
                 for repo in &repos {
-                    db::upsert_remote_project(db, &repo.full_name)?;
+                    db::upsert_remote_project(db, repo)?;
                 }
                 Ok(())
             })?;
@@ -106,29 +102,13 @@ fn remote_backoff(failures: i64) -> Duration {
     Duration::from_secs(minutes.min(60) * 60)
 }
 
-/// Sync every `interval`, forever: a long-running background worker.
-pub async fn watch(db: &Connection, interval: Duration) -> Result<()> {
-    ui::info(&format!(
-        "syncing every {}s (ctrl-c to stop)",
-        interval.as_secs()
-    ));
-    loop {
-        match run(db, false).await {
-            Ok(Some(synced)) => report(&synced),
-            Ok(None) => ui::info("another sync is running; skipping"),
-            Err(e) => ui::warn(&format!("sync failed: {e:#}")),
-        }
-        tokio::time::sleep(interval).await;
-    }
-}
-
 pub fn report(synced: &Synced) {
     let local = format!("indexed {} local", synced.local);
     match &synced.remote {
         Remote::Indexed(n) => ui::success(&format!("{local}, {n} remote")),
         Remote::NotLoggedIn => ui::success(&format!(
             "{local}; GitHub skipped (run {})",
-            "p github login".bold()
+            "gh auth login".bold()
         )),
         Remote::BackingOff { retry_in } => ui::success(&format!(
             "{local}; GitHub skipped after recent failures (retrying in {}m; {} forces it)",
@@ -175,7 +155,7 @@ pub fn refresh_in_background(db: &Connection) -> Result<()> {
 fn spawn_worker() -> Result<()> {
     let mut command = Command::new(env::current_exe()?);
     command
-        .args(["index", "--quiet", "--background"])
+        .args(["index", "--background"])
         .env(DISABLE_ENV, "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())

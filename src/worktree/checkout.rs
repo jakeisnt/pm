@@ -1,9 +1,8 @@
 //! `p checkout`: put a branch in the primary checkout, clearing whatever is in
 //! the way. Uncommitted work is stashed or moved, never discarded.
 
-use super::{Repo, Worktree, display, leave_to, remove_one, write_cd_file};
+use super::{Repo, Worktree, remove_worktree};
 use crate::{
-    cli::{CheckoutArgs, RemoveArgs},
     git, ui,
     ui::{info, success, tildify, warn},
 };
@@ -11,9 +10,9 @@ use anyhow::{Context, Result, bail};
 use colored::Colorize;
 use std::path::Path;
 
-pub fn checkout(args: CheckoutArgs) -> Result<()> {
+pub fn checkout(name: Option<String>) -> Result<()> {
     let repo = Repo::discover()?;
-    let Some(branch) = choose_branch(&repo, args.branch.as_deref())? else {
+    let Some(branch) = choose_branch(&repo, name.as_deref())? else {
         return Ok(());
     };
     let primary = &repo.primary;
@@ -68,17 +67,8 @@ pub fn checkout(args: CheckoutArgs) -> Result<()> {
                 )
             })?;
         }
-        let opts = RemoveArgs {
-            branches: Vec::new(),
-            force: false,
-            force_delete: false,
-            no_delete_branch: true,
-            hooks: args.hooks,
-        };
-        remove_one(&repo, wt, primary, &opts)?;
-        if repo.is_current(wt) {
-            return leave_to(primary);
-        }
+        remove_worktree(&primary.path, &wt.path, false)?;
+        success(&format!("Removed worktree {}", tildify(&wt.path)));
     }
     enter_primary(&repo)
 }
@@ -141,10 +131,10 @@ fn undo(primary: &Worktree, holder: Option<&Worktree>, branch: &str, stashes: &S
 }
 
 fn enter_primary(repo: &Repo) -> Result<()> {
-    if !repo.is_current(&repo.primary) && !write_cd_file(&repo.primary.path)? {
-        ui::spawn_shell_in(&display(&repo.primary.path))?;
+    if repo.is_current(&repo.primary) {
+        return Ok(());
     }
-    Ok(())
+    ui::enter(&repo.primary.path)
 }
 
 /// Stashing mid-merge or mid-rebase would lose that state, so refuse.
@@ -169,12 +159,11 @@ fn ensure_idle(path: &Path) -> Result<()> {
 
 /// Locked worktrees are in use by something else (often a running agent).
 fn ensure_unlocked(wt: &Worktree) -> Result<()> {
-    let file = git::output(&wt.path, &["rev-parse", "--git-path", "locked"])?;
-    if wt.path.join(file).exists() {
+    if wt.locked {
         bail!(
             "worktree {} is locked; release it with {}",
             tildify(&wt.path),
-            format!("git worktree unlock '{}'", display(&wt.path)).bold()
+            format!("git worktree unlock '{}'", wt.path.display()).bold()
         );
     }
     Ok(())
@@ -188,7 +177,7 @@ fn stash(repo: &Repo, path: &Path, branch: &str) -> Result<Option<String>> {
         .iter()
         .filter_map(|wt| wt.path.strip_prefix(path).ok())
         .filter(|rel| !rel.as_os_str().is_empty())
-        .map(|rel| format!(":(exclude,literal){}", display(rel)))
+        .map(|rel| format!(":(exclude,literal){}", rel.display()))
         .collect();
     let with_paths = |args: &[&str]| {
         let mut args = args.to_vec();

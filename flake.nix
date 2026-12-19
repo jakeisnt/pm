@@ -35,13 +35,12 @@
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
 
-          # nixpkgs links -sys crates against system libraries instead of vendored copies.
+          # nixpkgs links rusqlite against its own SQLite instead of the bundled copy.
           nativeBuildInputs = [ pkgs.pkg-config ];
-          buildInputs = [ pkgs.aws-lc pkgs.sqlite ];
+          buildInputs = [ pkgs.sqlite ];
 
-          # Integration tests drive real git; reqwest loads system CA certs.
+          # Integration tests drive real git.
           nativeCheckInputs = [ pkgs.git ];
-          preCheck = "export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
 
           meta = {
             description = "A fast Rust project manager CLI";
@@ -53,7 +52,7 @@
       });
 
       devShells = forAllSystems (pkgs: rust: {
-        default = pkgs.mkShell { packages = [ rust pkgs.cmake ]; };
+        default = pkgs.mkShell { packages = [ rust ]; };
       });
 
       apps = forAllSystems (pkgs: _: {
