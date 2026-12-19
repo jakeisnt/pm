@@ -48,7 +48,7 @@ cargo fmt --check
 `p` gets you to a project, and to a branch of it, in a keystroke. It needs `git`, and [`gh`](https://cli.github.com) (logged in) for anything that touches GitHub. Install the shell hook so `p` can change your shell's directory:
 
 ```bash
-p hook --install              # zsh, bash or fish; without it, p opens a subshell instead
+p hook --install              # zsh, bash, fish or nu; without it, p opens a subshell instead
 ```
 
 ### Projects

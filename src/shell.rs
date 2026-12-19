@@ -28,15 +28,28 @@ const FISH: &str = r#"function p
   return $s
 end"#;
 
+const NU: &str = r#"def --env --wrapped p [...args] {
+  let f = (mktemp -t p-cd.XXXXXX)
+  let ok = try { with-env { PM_CD_FILE: $f } { ^p ...$args }; true } catch { false }
+  let dest = (open --raw $f | str trim)
+  rm -f $f
+  if ($dest | is-not-empty) { cd $dest }
+  if not $ok { error make --unspanned { msg: "p failed" } }
+}"#;
+
 fn text(shell: Shell) -> String {
     let body = match shell {
         Shell::Fish => FISH,
+        Shell::Nu => NU,
         Shell::Zsh | Shell::Bash => POSIX,
     };
     format!("{START}\n{body}\n{END}\n")
 }
 
 fn detect() -> Shell {
+    if env::var_os("NU_VERSION").is_some() {
+        return Shell::Nu;
+    }
     match env::var("SHELL").unwrap_or_default().rsplit('/').next() {
         Some("fish") => Shell::Fish,
         Some("bash") => Shell::Bash,
@@ -50,6 +63,14 @@ fn rc_file(shell: Shell) -> Result<PathBuf> {
         Shell::Zsh => home.join(".zshrc"),
         Shell::Bash => home.join(".bashrc"),
         Shell::Fish => home.join(".config/fish/conf.d/p.fish"),
+        // Nushell reads ~/.config on every platform when that dir exists.
+        Shell::Nu => match home.join(".config/nushell") {
+            dir if dir.is_dir() => dir.join("config.nu"),
+            _ => directories::BaseDirs::new()
+                .context("home dir unavailable")?
+                .config_dir()
+                .join("nushell/config.nu"),
+        },
     })
 }
 
