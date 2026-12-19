@@ -85,7 +85,12 @@ pub fn hook(shell: Option<Shell>, install: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(&path, updated)?;
+    fs::write(&path, updated).with_context(|| {
+        format!(
+            "can't write {}; add the output of `p hook` to your shell config yourself",
+            ui::tildify(&path)
+        )
+    })?;
     ui::success(&format!(
         "installed in {}; open a new shell to use it",
         ui::tildify(&path)
