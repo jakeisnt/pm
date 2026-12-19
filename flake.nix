@@ -11,64 +11,64 @@
 
   outputs = { self, nixpkgs, rust-overlay }:
     let
-      systems = [
-        "aarch64-darwin"
-        "aarch64-linux"
-        "x86_64-darwin"
-        "x86_64-linux"
-      ];
+      inherit (nixpkgs) lib;
 
-      forAllSystems = nixpkgs.lib.genAttrs systems;
-
-      packages = forAllSystems (system:
-        let
-          pkgs = import nixpkgs {
-            inherit system;
-            overlays = [ (import rust-overlay) ];
-          };
-          rust = pkgs.rust-bin.stable."1.91.0".default;
-          rustPlatform = pkgs.makeRustPlatform {
-            cargo = rust;
-            rustc = rust;
-          };
-        in
-        {
-          default = rustPlatform.buildRustPackage {
-            pname = "pm";
-            version = "0.1.0";
-
-            src = ./.;
-            cargoLock.lockFile = ./Cargo.lock;
-
-            # aws-lc-sys (rustls' crypto backend) builds C code with cmake.
-            nativeBuildInputs = [ pkgs.cmake ];
-
-            meta = with nixpkgs.lib; {
-              description = "A fast Rust project manager CLI";
-              homepage = "https://github.com/jakeisnt/pm";
-              license = licenses.mit;
-              mainProgram = "p";
+      forAllSystems = f: lib.genAttrs
+        [ "aarch64-darwin" "aarch64-linux" "x86_64-darwin" "x86_64-linux" ]
+        (system:
+          let
+            pkgs = import nixpkgs {
+              inherit system;
+              overlays = [ (import rust-overlay) ];
             };
-          };
-        });
+          in
+          f pkgs (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml));
+
+      cargoToml = lib.importTOML ./Cargo.toml;
     in
     {
-      inherit packages;
+      packages = forAllSystems (pkgs: rust: {
+        default = (pkgs.makeRustPlatform { cargo = rust; rustc = rust; }).buildRustPackage {
+          pname = cargoToml.package.name;
+          inherit (cargoToml.package) version;
 
-      apps = forAllSystems (system: {
+          src = ./.;
+          cargoLock.lockFile = ./Cargo.lock;
+
+          # nixpkgs links -sys crates against system libraries instead of vendored copies.
+          nativeBuildInputs = [ pkgs.pkg-config ];
+          buildInputs = [ pkgs.aws-lc pkgs.sqlite ];
+
+          # Integration tests drive real git; reqwest loads system CA certs.
+          nativeCheckInputs = [ pkgs.git ];
+          preCheck = "export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+
+          meta = {
+            description = "A fast Rust project manager CLI";
+            homepage = "https://github.com/jakeisnt/pm";
+            license = lib.licenses.mit;
+            mainProgram = "p";
+          };
+        };
+      });
+
+      devShells = forAllSystems (pkgs: rust: {
+        default = pkgs.mkShell { packages = [ rust pkgs.cmake ]; };
+      });
+
+      apps = forAllSystems (pkgs: _: {
         default = {
           type = "app";
-          program = "${packages.${system}.default}/bin/p";
+          program = lib.getExe self.packages.${pkgs.stdenv.hostPlatform.system}.default;
         };
       });
 
       overlays.default = final: _prev: {
-        pm = packages.${final.system}.default;
+        pm = self.packages.${final.stdenv.hostPlatform.system}.default;
       };
 
-      nixosModules.default = { pkgs, ... }:
-        {
-          environment.systemPackages = [ self.packages.${pkgs.system}.default ];
-        };
+      nixosModules.default = { pkgs, ... }: {
+        environment.systemPackages = [ self.packages.${pkgs.stdenv.hostPlatform.system}.default ];
+      };
     };
 }
